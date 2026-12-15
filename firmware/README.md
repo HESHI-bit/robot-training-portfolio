@@ -20,20 +20,22 @@ firmware/
     └── main.cpp        安全链 + 100Hz 控制 + 20Hz 遥测
 ```
 
-## 接线表
+## 接线表（ESP32-S3-DevKitC N16R8，v4）
 
-| 功能 | ESP32 | TB6612 / 外设 | 备注 |
+| 功能 | ESP32-S3 | TB6612 / 外设 | 备注 |
 |---|---|---|---|
-| 左轮 PWM | GPIO25 | PWMA | 20kHz / 10bit |
-| 左轮方向 | GPIO26 / 27 | AIN1 / AIN2 | |
-| 右轮 PWM | GPIO14 | PWMB | |
-| 右轮方向 | GPIO32 / 33 | BIN1 / BIN2 | |
-| 驱动使能 | GPIO13 | STBY | 上电默认拉低 |
-| 左编码器 | GPIO18 / 19 | A / B | 内部上拉已开 |
-| 右编码器 | GPIO23 / 4 | A / B | |
+| 左轮 PWM | GPIO12 | PWMA | 20kHz / 10bit |
+| 左轮方向 | GPIO14 / 13 | AIN1 / AIN2 | |
+| 右轮 PWM | GPIO9 | PWMB | |
+| 右轮方向 | GPIO11 / 10 | BIN1 / BIN2 | |
+| 驱动使能 | GPIO6 | STBY | 上电默认拉低 |
+| 左编码器 | GPIO38 / 39 | A / B | 避开 PSRAM（GPIO33-37 占用） |
+| 右编码器 | GPIO40 / 41 | A / B | |
 | 电池检测 | GPIO34 | 分压中点 | 100k:20k，只能输入 |
 | I2C | GPIO21 / 22 | SDA / SCL | ToF / OLED / IMU |
 | 摄像头 | GPIO17 / 16 | TX / RX | UART1 @115200 |
+
+> v3 修正：编码器原分配在 GPIO35/36/37 会读到 PSRAM 随机电平，已挪到 38-41。
 
 **供电**：3S 锂电 → TB6612 VM（≤13.5V）；ESP32 由 5V BUCK 供电；**所有 GND 必须共地**。
 
@@ -42,7 +44,7 @@ firmware/
 
 ## 编译与上传
 
-VSCode 装 PlatformIO IDE 插件 → 打开 `firmware/` 目录 → 左下角勾选 `env:esp32dev` → Upload。
+VSCode 装 PlatformIO IDE 插件 → 打开 `firmware/` 目录 → 右下角选 `esp32s3dev`（板型 esp32s3box）→ Upload。
 
 ## 台架测试顺序（不要跳）
 
