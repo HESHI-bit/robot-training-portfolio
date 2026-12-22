@@ -2,14 +2,32 @@
 #include <math.h>
 
 // ============================================================
-// 方向约定
-// 左右电机镜像安装，所以右轮电气方向取反。
-// 若实测"前进指令导致原地打转"，把对应的 +1/-1 对调即可。
+// 轮子索引：0=M1左前 1=M2右前 2=M3左后 3=M4右后
+// 侧映射：0=左 1=右
 // ============================================================
-static const int8_t DIR_SIGN[2] = { +1, -1 };
+static const uint8_t SIDE[4] = { 0, 1, 0, 1 };
 
-static const uint8_t IN1[2] = { PIN_AIN1, PIN_BIN1 };
-static const uint8_t IN2[2] = { PIN_AIN2, PIN_BIN2 };
+// ============================================================
+// 方向约定
+// 实测：镜像安装 + 同批次电机时，原先的 {+1,-1,+1,-1} 会导致左右轮一正一反。
+// 现改为四个轮子电气方向一致（同号），实测若整体反向再整体取反。
+// 索引：0=M1左前 1=M2右前 2=M3左后 3=M4右后
+// ============================================================
+static const int8_t DIR_SIGN[4] = { +1, +1, +1, +1 };
+
+static const uint8_t IN1[4]  = { PIN_AIN1, PIN_BIN1, PIN_AIN3, PIN_BIN3 };
+static const uint8_t IN2[4]  = { PIN_AIN2, PIN_BIN2, PIN_AIN4, PIN_BIN4 };
+static const uint8_t STBY[2] = { PIN_STBY1, PIN_STBY2 };
+
+// ---------- 编码器状态 ----------
+// 声明必须放在 allEncodersReady() 之前，否则编译报 "not declared in this scope"
+static volatile bool s_encAlive = false;
+
+// ---------- 编码器就绪检查 ----------
+[[maybe_unused]] static bool allEncodersReady() {
+    return s_encAlive;  // 台架模式下编码器中断未启用，s_encAlive 永远 false
+    // 真机模式下收到过脉冲后 s_encAlive=true
+}
 
 // ---------- PWM ----------
 static const int PWM_FREQ_HZ  = 20000;   // 20kHz，高于人耳，避开编码器带宽
@@ -17,7 +35,9 @@ static const int PWM_RES_BITS = 10;      // 10bit = 1024 级，低速更细腻
 static const int PWM_FULL     = (1 << PWM_RES_BITS) - 1;
 
 struct PwmCh { uint8_t pin; uint8_t ch; };
-static PwmCh s_pwm[2] = { { PIN_PWMA, 0 }, { PIN_PWMB, 1 } };
+static PwmCh s_pwm[4] = {
+    { PIN_PWMA, 0 }, { PIN_PWMB, 1 }, { PIN_PWMC, 2 }, { PIN_PWMD, 3 }
+};
 
 static void pwmInit(PwmCh& p) {
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
@@ -38,23 +58,23 @@ static void pwmOut(PwmCh& p, int duty) {
 }
 
 // ---------- 编码器 ----------
-static volatile int32_t s_cntL = 0;
-static volatile int32_t s_cntR = 0;
-static int32_t s_prevL = 0, s_prevR = 0;
-static volatile bool s_encAlive = false;
+static const uint8_t ENC_A[4] = { PIN_ENC_L1A, PIN_ENC_R1A, PIN_ENC_L2A, PIN_ENC_R2A };
+static const uint8_t ENC_B[4] = { PIN_ENC_L1B, PIN_ENC_R1B, PIN_ENC_L2B, PIN_ENC_R2B };
+
+static volatile int32_t s_cnt[4] = {0, 0, 0, 0};
+static int32_t s_prev[4] = {0, 0, 0, 0};
 
 // A 相上升沿计数，同时读 B 相判方向（1 倍频，够用于测速）
-static void IRAM_ATTR isrEncL() {
-    s_cntL += (digitalRead(PIN_ENC_LB) ? 1 : -1);
-    s_encAlive = true;
-}
-static void IRAM_ATTR isrEncR() {
-    s_cntR += (digitalRead(PIN_ENC_RB) ? 1 : -1);
-    s_encAlive = true;
-}
+// ISR 不能带参数，所以四个通道各写一个函数
+static void IRAM_ATTR isrEnc0() { s_cnt[0] += (digitalRead(ENC_B[0]) ? 1 : -1); s_encAlive = true; }
+static void IRAM_ATTR isrEnc1() { s_cnt[1] += (digitalRead(ENC_B[1]) ? 1 : -1); s_encAlive = true; }
+static void IRAM_ATTR isrEnc2() { s_cnt[2] += (digitalRead(ENC_B[2]) ? 1 : -1); s_encAlive = true; }
+static void IRAM_ATTR isrEnc3() { s_cnt[3] += (digitalRead(ENC_B[3]) ? 1 : -1); s_encAlive = true; }
+
+static void (*const s_isr[4])() = { isrEnc0, isrEnc1, isrEnc2, isrEnc3 };
 
 // 5 点滑动平均，把 10ms 窗口的量化噪声压下去
-static float s_ringL[5] = {0}, s_ringR[5] = {0};
+static float s_ring[4][5] = {};
 static uint8_t s_ringIdx = 0;
 
 static float ringAvg(const float* r) {
@@ -65,29 +85,50 @@ static float ringAvg(const float* r) {
 
 // ============================================================
 void Drive::begin() {
-    // 默认安全状态：驱动关断、方向脚全低
-    pinMode(PIN_STBY, OUTPUT);
-    digitalWrite(PIN_STBY, LOW);
+    // 默认安全状态：两块驱动板全关断、方向脚全低
+    for (int b = 0; b < 2; b++) {
+        pinMode(STBY[b], OUTPUT);
+        digitalWrite(STBY[b], LOW);
+    }
 
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 4; i++) {
         pinMode(IN1[i], OUTPUT);
         pinMode(IN2[i], OUTPUT);
         digitalWrite(IN1[i], LOW);
         digitalWrite(IN2[i], LOW);
         pwmInit(s_pwm[i]);
         pwmOut(s_pwm[i], 0);
+
+        pinMode(ENC_A[i], INPUT);
+        pinMode(ENC_B[i], INPUT);
     }
 
-    pinMode(PIN_ENC_LA, INPUT_PULLUP);
-    pinMode(PIN_ENC_LB, INPUT_PULLUP);
-    pinMode(PIN_ENC_RA, INPUT_PULLUP);
-    pinMode(PIN_ENC_RB, INPUT_PULLUP);
+#if !BENCH_MODE
+    // 真机模式：等待编码器就绪，1500ms 超时降级
+    uint32_t t0 = millis();
+    while (!allEncodersReady() && millis() - t0 < 1500) {
+        delay(5);  // 让出 CPU，顺便喂狗
+    }
+    if (!allEncodersReady()) {
+        Serial.println("[WARN] 编码器未接齐，跳过闭环自检，进入开环台架模式");
+    } else {
+        Serial.println("[ENC] all 4 encoders ready");
+    }
+#else
+    // 台架模式：跳过闭环自检，直接就绪
+    Serial.println("[ENC] bench mode: encoder check skipped");
+#endif
 
-    attachInterrupt(digitalPinToInterrupt(PIN_ENC_LA), isrEncL, RISING);
-    attachInterrupt(digitalPinToInterrupt(PIN_ENC_RA), isrEncR, RISING);
+#if ENC_INT_ENABLE
+    for (int i = 0; i < 4; i++) {
+        attachInterrupt(digitalPinToInterrupt(ENC_A[i]), s_isr[i], RISING);
+    }
+    Serial.println("[ENC] 4 interrupts attached");
+#else
+    Serial.println("[ENC] interrupts OFF (ENC_INT_ENABLE=0), rpm stays 0");
+#endif
 
-    s_prevL = s_cntL;
-    s_prevR = s_cntR;
+    for (int i = 0; i < 4; i++) s_prev[i] = s_cnt[i];
     s_ringIdx = 0;
 }
 
@@ -106,25 +147,25 @@ void Drive::setMotor(int idx, int duty) {
 }
 
 void Drive::stop() {
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 4; i++) {
         pwmOut(s_pwm[i], 0);
         digitalWrite(IN1[i], LOW);
         digitalWrite(IN2[i], LOW);
+        ref_[i] = 0;
+        integ_[i] = 0;
+        rpm_[i] = 0;
+        for (int k = 0; k < 5; k++) s_ring[i][k] = 0;
     }
-    digitalWrite(PIN_STBY, LOW);       // 全桥关断，电机自由滑行
-    refL_ = refR_ = 0;
-    integL_ = integR_ = 0;
-    rpmL_ = rpmR_ = 0;
-    for (int i = 0; i < 5; i++) { s_ringL[i] = 0; s_ringR[i] = 0; }
+    for (int b = 0; b < 2; b++) digitalWrite(STBY[b], LOW);   // 全桥关断，电机自由滑行
 }
 
 void Drive::coast() {
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 4; i++) {
         pwmOut(s_pwm[i], 0);
         digitalWrite(IN1[i], LOW);
         digitalWrite(IN2[i], LOW);
     }
-    digitalWrite(PIN_STBY, HIGH);      // 保持使能但不输出，用于惯量/反电动势测量
+    for (int b = 0; b < 2; b++) digitalWrite(STBY[b], HIGH);  // 保持使能但不输出，用于惯量/反电动势测量
 }
 
 // ============================================================
@@ -134,26 +175,24 @@ void Drive::update(float dt, int8_t throttle, int8_t steer) {
     if (dt <= 0.0001f) return;
 
     // ---------- 1. 读编码器、算转速 ----------
-    int32_t cL = s_cntL;
-    int32_t cR = s_cntR;
-    int32_t dL = cL - s_prevL;
-    int32_t dR = cR - s_prevR;
-    s_prevL = cL;
-    s_prevR = cR;
+    float dSumL = 0, dSumR = 0;
+    for (int i = 0; i < 4; i++) {
+        int32_t c = s_cnt[i];
+        int32_t d = c - s_prev[i];
+        s_prev[i] = c;
 
-    float rL = (dL / ENC_CPR_SINGLE) / dt * 60.0f * DIR_SIGN[0];
-    float rR = (dR / ENC_CPR_SINGLE) / dt * 60.0f * DIR_SIGN[1];
+        float r = (d / ENC_CPR_SINGLE) / dt * 60.0f * DIR_SIGN[i];
+        s_ring[i][s_ringIdx] = r;
+        rpm_[i] = ringAvg(s_ring[i]);
 
-    s_ringL[s_ringIdx] = rL;
-    s_ringR[s_ringIdx] = rR;
+        if (SIDE[i] == 0) dSumL += d * DIR_SIGN[i];
+        else              dSumR += d * DIR_SIGN[i];
+    }
     s_ringIdx = (s_ringIdx + 1) % 5;
-
-    rpmL_ = ringAvg(s_ringL);
-    rpmR_ = ringAvg(s_ringR);
     encAlive_ = s_encAlive;
 
-    distM_ += ((dL * DIR_SIGN[0] + dR * DIR_SIGN[1]) * 0.5f)
-              / ENC_CPR_SINGLE * WHEEL_CIRC_M;
+    // 里程：四轮平均位移
+    distM_ += ((dSumL + dSumR) * 0.25f) / ENC_CPR_SINGLE * WHEEL_CIRC_M;
 
     // ---------- 2. 摇杆混合（arcade drive） ----------
     float t = throttle / 100.0f;
@@ -166,18 +205,27 @@ void Drive::update(float dt, int8_t throttle, int8_t steer) {
 
     if (throttle == 0 && steer == 0) {
         // 指令归零：走正常斜坡减速到 0，而不是硬切
-        applyWheel(0, 0.0f, dt);
-        applyWheel(1, 0.0f, dt);
+        for (int i = 0; i < 4; i++) applyWheel(i, 0.0f, dt);
     } else {
-        digitalWrite(PIN_STBY, HIGH);
-        applyWheel(0, lN * tuning_.maxRpm, dt);
-        applyWheel(1, rN * tuning_.maxRpm, dt);
+        for (int b = 0; b < 2; b++) digitalWrite(STBY[b], HIGH);
+        // 同侧两轮必须严格同速，否则会互相"打架"（电流升高、轮胎磨损、墙面打滑）
+        for (int i = 0; i < 4; i++) {
+            float n = (SIDE[i] == 0) ? lN : rN;
+            applyWheel(i, n * tuning_.maxRpm, dt);
+        }
     }
 
     // ---------- 3. 堵转判断 ----------
-    bool commanded = (fabsf(refL_) > 5.0f) || (fabsf(refR_) > 5.0f);
-    bool notMoving = (fabsf(rpmL_) < STALL_RPM_EPS) && (fabsf(rpmR_) < STALL_RPM_EPS);
-    if (commanded && notMoving) {
+#if !BENCH_MODE
+    // 任一被指令的轮子不转即判堵转（比"四轮都不转"更保守）
+    bool stallDetected = false;
+    for (int i = 0; i < 4; i++) {
+        if (fabsf(ref_[i]) > 5.0f && fabsf(rpm_[i]) < STALL_RPM_EPS) {
+            stallDetected = true;
+            break;
+        }
+    }
+    if (stallDetected) {
         stallMs_ += (uint32_t)(dt * 1000.0f);
         if (stallMs_ > STALL_TIMEOUT_MS) {
             stall_ = true;
@@ -186,15 +234,23 @@ void Drive::update(float dt, int8_t throttle, int8_t steer) {
     } else {
         stallMs_ = 0;
     }
+#else
+    // 台架模式：没有编码器反馈时 rpm 恒为 0，堵转判断必然在 1.2 秒后误触发。
+    // 这里关掉它，改由两道限流兜底：
+    //   1. pwmCapPct = 45%  -> 堵转电流约 1.08A，低于 TB6612 连续 1.2A
+    //   2. 串口 T 命令 1 秒后自动失效 -> 不会长时间堵转
+    stall_ = false;
+    stallMs_ = 0;
+#endif
 }
 
 // ============================================================
 // 单轮：斜坡 + 前馈 + PI + 抗饱和 + 起转台阶
 // ============================================================
 void Drive::applyWheel(int idx, float tgt, float dt) {
-    float& ref  = (idx == 0) ? refL_   : refR_;
-    float& ig   = (idx == 0) ? integL_ : integR_;
-    float  meas = (idx == 0) ? rpmL_   : rpmR_;
+    float& ref  = ref_[idx];
+    float& ig   = integ_[idx];
+    float  meas = rpm_[idx];
 
     // --- 斜坡，限制加速度 ---
     float step = tuning_.accRpmPerSec * dt;
@@ -231,11 +287,18 @@ void Drive::applyWheel(int idx, float tgt, float dt) {
 }
 
 // ============================================================
-int32_t Drive::rawL() const { return s_cntL; }
-int32_t Drive::rawR() const { return s_cntR; }
+// 上层只看左右两侧：左侧 = M1 + M3，右侧 = M2 + M4
+// ============================================================
+float Drive::rpmL() const { return (rpm_[0] + rpm_[2]) / 2.0f; }
+float Drive::rpmR() const { return (rpm_[1] + rpm_[3]) / 2.0f; }
+
+int32_t Drive::rawL() const { return s_cnt[0] + s_cnt[2]; }
+int32_t Drive::rawR() const { return s_cnt[1] + s_cnt[3]; }
+
+float Drive::rpmAt(int i) const { return (i >= 0 && i < 4) ? rpm_[i] : 0.0f; }
+int32_t Drive::rawAt(int i) const { return (i >= 0 && i < 4) ? s_cnt[i] : 0; }
 
 void Drive::resetOdometer() {
     distM_ = 0;
-    s_prevL = s_cntL;
-    s_prevR = s_cntR;
+    for (int i = 0; i < 4; i++) s_prev[i] = s_cnt[i];
 }

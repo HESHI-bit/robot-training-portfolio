@@ -55,12 +55,48 @@ class CtrlCb : public BLECharacteristicCallbacks {
         uint8_t* d = ch->getData();
         size_t   n = ch->getLength();
 
-        if (!ctrlFrameValid(d, n)) {
+        // ---- 诊断：打印收到的原始字节 ----
+        Serial.printf("[RX] len=%u :", (unsigned)n);
+        for (size_t i = 0; i < n && i < 16; i++) Serial.printf(" %02X", d[i]);
+        Serial.println();
+
+        if (n != sizeof(CtrlFrame)) {
+            Serial.printf("[RX] REJECT 长度 %u != 6\n", (unsigned)n);
             s_cmd.badCnt++;
             return;
         }
 
         const CtrlFrame* f = reinterpret_cast<const CtrlFrame*>(d);
+
+        if (f->head != HEAD_CTRL) {
+            Serial.printf("[RX] REJECT 帧头 %02X != A5\n", f->head);
+            s_cmd.badCnt++;
+            return;
+        }
+        if (f->mode > MODE_ESTOP) {
+            Serial.printf("[RX] REJECT mode %u > 2\n", f->mode);
+            s_cmd.badCnt++;
+            return;
+        }
+        if (f->throttle < -100 || f->throttle > 100) {
+            Serial.printf("[RX] REJECT throttle %d 越界\n", f->throttle);
+            s_cmd.badCnt++;
+            return;
+        }
+        if (f->steer < -100 || f->steer > 100) {
+            Serial.printf("[RX] REJECT steer %d 越界\n", f->steer);
+            s_cmd.badCnt++;
+            return;
+        }
+        uint8_t calc = crc8(d, n - 1);
+        if (calc != f->crc) {
+            Serial.printf("[RX] REJECT CRC 计算=%02X 帧内=%02X\n", calc, f->crc);
+            s_cmd.badCnt++;
+            return;
+        }
+
+        Serial.printf("[RX] OK seq=%u mode=%u thr=%d steer=%d\n",
+                      f->seq, f->mode, f->throttle, f->steer);
 
         // 序号连续性：只做统计，不因丢帧拒绝本帧
         if ((uint8_t)(s_cmd.seq + 1) != f->seq) s_cmd.lostCnt++;
@@ -108,7 +144,9 @@ void BleLink::begin(const char* deviceName, ConfigHandler cfgHandler,
     s_cmdHandler = cmdHandler;
 
     BLEDevice::init(deviceName);
-    BLEDevice::setPower(ESP_PWR_LVL_P9);       // 最大发射功率，室内够用
+    // 降功率减少 BLE 初始化峰值电流，降低 BOD 触发概率。
+    // 室内距离近，P3 足够；供电改善后可改回 P9。
+    BLEDevice::setPower(ESP_PWR_LVL_P3);
 
     BLEServer* server = BLEDevice::createServer();
     server->setCallbacks(new ServerCb());
@@ -157,6 +195,10 @@ void BleLink::begin(const char* deviceName, ConfigHandler cfgHandler,
 }
 
 bool BleLink::connected() const { return s_connected; }
+
+// 返回回调实际写入的 s_cmd —— 修复"写 s_cmd / 读 cmd_"导致指令丢失的问题
+const RemoteCmd& BleLink::cmd() const { return s_cmd; }
+bool BleLink::everConnected() const { return s_everConnected; }
 
 void BleLink::sendTelemetry(TelemetryFrame& f) {
     if (!s_connected || s_tele == nullptr) return;
