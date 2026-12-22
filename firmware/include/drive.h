@@ -11,7 +11,11 @@ struct DriveTuning {
     float maxRpm      = MOTOR_RATED_RPM;  // 指令上限，默认取额定转速
     float accRpmPerSec = 28.0f;           // 加速度上限
     float kickPwmPct  = 18.0f;            // 起转台阶，越过死区
-    float pwmCapPct   = 60.0f;            // 占空比硬上限（首次调试） 
+    // 占空比硬上限。真机模式设为 45%：
+    //   电机内阻约 5Ω（12V/2.4A），45% 占空比下堵转电流约 1.08A，
+    //   仍低于 TB6612 连续 1.2A，但余量变小；60% 时堵转 1.44A 会超规格。
+    //   真机由编码器闭环 + 堵转检测兜底，堵转 1s 会自动停车。
+    float pwmCapPct   = 45.0f;
     float kp          = 0.8f;
     float ki          = 4.0f;
 };
@@ -24,15 +28,20 @@ public:
     // 每 10ms 调用一次；throttle/steer 均为 -100..100
     void  update(float dt, int8_t throttle, int8_t steer);
 
-    // 立即停止：切断 PWM + STBY 拉低（默认安全状态）
+    // 立即停止：切断 PWM + 两块驱动板 STBY 拉低（默认安全状态）
     void  stop();
     void  coast();
 
-    // 反馈量
-    float   rpmL() const { return rpmL_; }
-    float   rpmR() const { return rpmR_; }
+    // 上层只看左右两侧；内部 4 轮：左侧 = M1+M3，右侧 = M2+M4
+    float   rpmL() const;
+    float   rpmR() const;
     int32_t rawL() const;
     int32_t rawR() const;
+
+    // 单轮调试用：0=M1左前 1=M2右前 2=M3左后 3=M4右后
+    float   rpmAt(int i) const;
+    int32_t rawAt(int i) const;
+
     float   distanceM() const { return distM_; }
     bool    stall() const { return stall_; }
     bool    encoderAlive() const { return encAlive_; }
@@ -44,9 +53,9 @@ private:
     void  setMotor(int idx, int duty);   // duty: -PWM_MAX..PWM_MAX
 
     DriveTuning tuning_;
-    float rpmL_ = 0, rpmR_ = 0;
-    float refL_ = 0, refR_ = 0;          // 斜坡后的参考转速
-    float integL_ = 0, integR_ = 0;
+    float rpm_[4]   = {0, 0, 0, 0};   // 实测转速（各轮独立）
+    float ref_[4]   = {0, 0, 0, 0};   // 斜坡后的参考转速
+    float integ_[4] = {0, 0, 0, 0};   // PI 积分项
     float distM_ = 0;
     bool  stall_ = false;
     bool  encAlive_ = false;
