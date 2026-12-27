@@ -25,9 +25,9 @@ public:
 
     void begin(const char* deviceName, ConfigHandler cfgHandler, CommandHandler cmdHandler);
 
-    const RemoteCmd& cmd() const { return cmd_; }
+    const RemoteCmd& cmd() const;
     bool  connected() const;
-    bool  everConnected() const { return everConnected_; }
+    bool  everConnected() const;
 
     // 内部补 seq 与 CRC 后发送；未连接时直接返回
     void sendTelemetry(TelemetryFrame& f);
