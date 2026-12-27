@@ -9,11 +9,17 @@ static const uint8_t SIDE[4] = { 0, 1, 0, 1 };
 
 // ============================================================
 // 方向约定
-// 实测：镜像安装 + 同批次电机时，原先的 {+1,-1,+1,-1} 会导致左右轮一正一反。
-// 现改为四个轮子电气方向一致（同号），实测若整体反向再整体取反。
 // 索引：0=M1左前 1=M2右前 2=M3左后 3=M4右后
+// DIR_SIGN：只作用于【输出占空比】。2026-12-27 实测电机重装后，
+// M2 的"电正方向"变成朝车尾滚，输出需取反 -> DIR_SIGN[1] = -1。
+// ENC_SIGN：只作用于【编码器 rpm/里程换算】。M2 输出取反后，
+// 车前进时编码器本身已读正数（W1 实测：e=+1 时 d=-2323，
+// 则 e=-1 即前滚时 d=+2323），故 ENC_SIGN 全 +1。
+// 注意：两者绝不能再用同一个数组——混用会让 M2 的 rpm 变负，
+// App 右轮速度 = (M2负 + M4正)/2 ≈ 0，显示在 0 附近徘徊。
 // ============================================================
-static const int8_t DIR_SIGN[4] = { +1, +1, +1, +1 };
+static const int8_t DIR_SIGN[4] = { +1, -1, +1, +1 };
+static const int8_t ENC_SIGN[4] = { +1, +1, +1, +1 };
 
 static const uint8_t IN1[4]  = { PIN_AIN1, PIN_BIN1, PIN_AIN3, PIN_BIN3 };
 static const uint8_t IN2[4]  = { PIN_AIN2, PIN_BIN2, PIN_AIN4, PIN_BIN4 };
@@ -99,9 +105,21 @@ void Drive::begin() {
         pwmInit(s_pwm[i]);
         pwmOut(s_pwm[i], 0);
 
-        pinMode(ENC_A[i], INPUT);
-        pinMode(ENC_B[i], INPUT);
+        // 必须开内部上拉：JGB37-520 霍尔编码器输出为开集电极，
+        // 用 INPUT 时信号线浮空，会读不到脉冲（表现为计数恒 0 或随机小负数）。
+        pinMode(ENC_A[i], INPUT_PULLUP);
+        pinMode(ENC_B[i], INPUT_PULLUP);
     }
+
+#if ENC_INT_ENABLE
+    // 中断必须先挂，再等编码器就绪；否则 s_encAlive 永远 false，自检必然误报
+    for (int i = 0; i < 4; i++) {
+        attachInterrupt(digitalPinToInterrupt(ENC_A[i]), s_isr[i], RISING);
+    }
+    Serial.println("[ENC] 4 interrupts attached");
+#else
+    Serial.println("[ENC] interrupts OFF (ENC_INT_ENABLE=0), rpm stays 0");
+#endif
 
 #if !BENCH_MODE
     // 真机模式：等待编码器就绪，1500ms 超时降级
@@ -117,15 +135,6 @@ void Drive::begin() {
 #else
     // 台架模式：跳过闭环自检，直接就绪
     Serial.println("[ENC] bench mode: encoder check skipped");
-#endif
-
-#if ENC_INT_ENABLE
-    for (int i = 0; i < 4; i++) {
-        attachInterrupt(digitalPinToInterrupt(ENC_A[i]), s_isr[i], RISING);
-    }
-    Serial.println("[ENC] 4 interrupts attached");
-#else
-    Serial.println("[ENC] interrupts OFF (ENC_INT_ENABLE=0), rpm stays 0");
 #endif
 
     for (int i = 0; i < 4; i++) s_prev[i] = s_cnt[i];
@@ -153,8 +162,8 @@ void Drive::stop() {
         digitalWrite(IN2[i], LOW);
         ref_[i] = 0;
         integ_[i] = 0;
-        rpm_[i] = 0;
-        for (int k = 0; k < 5; k++) s_ring[i][k] = 0;
+        // 不清零 rpm_ 和 s_ring：保留真实转速读数，避免 fault 期间每 10ms 清零
+        // 导致 rpm 永远显示 0（曾造成心跳 rpm 恒 0 的假象）。
     }
     for (int b = 0; b < 2; b++) digitalWrite(STBY[b], LOW);   // 全桥关断，电机自由滑行
 }
@@ -166,6 +175,15 @@ void Drive::coast() {
         digitalWrite(IN2[i], LOW);
     }
     for (int b = 0; b < 2; b++) digitalWrite(STBY[b], HIGH);  // 保持使能但不输出，用于惯量/反电动势测量
+}
+
+void Drive::directWheel(int idx, int pct) {
+    if (idx < 0 || idx > 3) return;
+    // 只开该轮所在驱动板的 STBY，其余电机保持关断
+    for (int b = 0; b < 2; b++) digitalWrite(STBY[b], (b == idx / 2) ? HIGH : LOW);
+    int duty = (int)(constrain((float)pct, -tuning_.pwmCapPct, tuning_.pwmCapPct)
+                     / 100.0f * PWM_FULL);
+    setMotor(idx, (int)(duty * (pct >= 0 ? 1 : -1)) * DIR_SIGN[idx]);
 }
 
 // ============================================================
@@ -181,12 +199,12 @@ void Drive::update(float dt, int8_t throttle, int8_t steer) {
         int32_t d = c - s_prev[i];
         s_prev[i] = c;
 
-        float r = (d / ENC_CPR_SINGLE) / dt * 60.0f * DIR_SIGN[i];
+        float r = (d / ENC_CPR_SINGLE) / dt * 60.0f * ENC_SIGN[i];
         s_ring[i][s_ringIdx] = r;
         rpm_[i] = ringAvg(s_ring[i]);
 
-        if (SIDE[i] == 0) dSumL += d * DIR_SIGN[i];
-        else              dSumR += d * DIR_SIGN[i];
+        if (SIDE[i] == 0) dSumL += d * ENC_SIGN[i];
+        else              dSumR += d * ENC_SIGN[i];
     }
     s_ringIdx = (s_ringIdx + 1) % 5;
     encAlive_ = s_encAlive;
@@ -217,14 +235,23 @@ void Drive::update(float dt, int8_t throttle, int8_t steer) {
 
     // ---------- 3. 堵转判断 ----------
 #if !BENCH_MODE
-    // 任一被指令的轮子不转即判堵转（比"四轮都不转"更保守）
-    bool stallDetected = false;
+    // 保守判据：必须是"所有被指令的轮子都不转"才判堵转。
+    // 原因：起步瞬间 rpm 滑动平均尚未建立，且个别轮编码器读数可能滞后，
+    // 用"任一轮不转"会误触发，把正常起步判成堵转并锁存。
+    bool anyCommanded = false;
+    bool allStopped   = true;
     for (int i = 0; i < 4; i++) {
-        if (fabsf(ref_[i]) > 5.0f && fabsf(rpm_[i]) < STALL_RPM_EPS) {
-            stallDetected = true;
-            break;
+        if (fabsf(ref_[i]) > 5.0f) {
+            anyCommanded = true;
+            if (fabsf(rpm_[i]) >= STALL_RPM_EPS) {
+                allStopped = false;   // 至少有一个轮在转 → 不是堵转
+            }
         }
     }
+    moveMs_ = anyCommanded ? (moveMs_ + (uint32_t)(dt * 1000.0f)) : 0;
+
+    // 起步保护：给油门后前 800ms 不判堵转，等 rpm 建立
+    bool stallDetected = anyCommanded && allStopped && (moveMs_ > 800);
     if (stallDetected) {
         stallMs_ += (uint32_t)(dt * 1000.0f);
         if (stallMs_ > STALL_TIMEOUT_MS) {

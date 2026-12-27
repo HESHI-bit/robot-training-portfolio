@@ -55,10 +55,10 @@ class CtrlCb : public BLECharacteristicCallbacks {
         uint8_t* d = ch->getData();
         size_t   n = ch->getLength();
 
-        // ---- 诊断：打印收到的原始字节 ----
-        Serial.printf("[RX] len=%u :", (unsigned)n);
-        for (size_t i = 0; i < n && i < 16; i++) Serial.printf(" %02X", d[i]);
-        Serial.println();
+        // ---- 诊断：打印收到的原始字节（平时关闭，20Hz 打印有抖动；排查协议时再打开）----
+        // Serial.printf("[RX] len=%u :", (unsigned)n);
+        // for (size_t i = 0; i < n && i < 16; i++) Serial.printf(" %02X", d[i]);
+        // Serial.println();
 
         if (n != sizeof(CtrlFrame)) {
             Serial.printf("[RX] REJECT 长度 %u != 6\n", (unsigned)n);

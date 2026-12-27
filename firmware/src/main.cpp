@@ -34,6 +34,27 @@ static int8_t   s_ovSteer = 0;
 static uint32_t s_ovMs = 0;
 static uint32_t s_ovDurationMs = 1000;   // T=1000ms；L=10000ms（长转，方便万用表测量）
 
+// 单轮直驱诊断：W<0..3> <pct -45..45>，5 秒自动失效，绕过 PI 与蓝牙
+static int8_t   s_wheelTestIdx = -1;
+static int8_t   s_wheelTestPct = 0;
+static uint32_t s_wheelTestMs  = 0;
+
+// 编码器引脚电平诊断：P 命令启动 2 秒翻转计数，手转轮子看哪根脚有信号
+static const uint8_t s_encPins[8] = {
+    PIN_ENC_L1A, PIN_ENC_L1B, PIN_ENC_R1A, PIN_ENC_R1B,
+    PIN_ENC_L2A, PIN_ENC_L2B, PIN_ENC_R2A, PIN_ENC_R2B
+};
+static bool     s_pinScanActive = false;
+static uint32_t s_pinScanMs = 0;
+static uint8_t  s_pinPrev[8] = {};
+static uint16_t s_pinFlip[8] = {};
+
+// 四轮自动轮巡：A 命令，依次单独驱动 M1..M4 各 1.5s，打印四通道计数增量
+static bool     s_autoScanActive = false;
+static uint32_t s_autoScanMs = 0;
+static uint8_t  s_autoStep = 0;
+static int32_t  s_autoCntBefore[4] = {};
+
 // ============================================================
 // Tuning <-> 配置帧 互转（App 读写参数都走这里）
 // ============================================================
@@ -124,6 +145,7 @@ static void handleSerial() {
             char cmd = toupper(s_line[0]);
             if (cmd == 'S') {
                 s_ovActive = false;
+                s_wheelTestIdx = -1;
                 s_estop = false;
                 drive.clearStall();
                 drive.stop();
@@ -141,16 +163,58 @@ static void handleSerial() {
                 } else {
                     Serial.println("[CMD] usage: T<thr> <st> (1s) or L<thr> <st> (10s)");
                 }
+            } else if (cmd == 'W') {
+                int idx = -1, pct = 0;
+                if (sscanf(s_line + 1, "%d %d", &idx, &pct) == 2 && idx >= 0 && idx <= 3) {
+                    s_wheelTestIdx = (int8_t)idx;
+                    s_wheelTestPct = (int8_t)constrain(pct, -45, 45);
+                    s_wheelTestMs = millis();
+                    Serial.printf("[CMD] direct M%d pct=%d (hold 5s)\n", idx + 1, s_wheelTestPct);
+                } else {
+                    Serial.println("[CMD] usage: W<motor 0-3> <pct -45..45> (0=M1 1=M2 2=M3 3=M4)");
+                }
             } else if (cmd == 'E') {
                 Serial.printf("[ENC] L raw=%ld rpm=%.2f | R raw=%ld rpm=%.2f | dist=%.3fm\n",
                               (long)drive.rawL(), drive.rpmL(),
                               (long)drive.rawR(), drive.rpmR(),
                               drive.distanceM());
+                Serial.printf("[RPM] M1=%.2f M2=%.2f M3=%.2f M4=%.2f | L=(M1+M3)/2 R=(M2+M4)/2\n",
+                              drive.rpmAt(0), drive.rpmAt(1), drive.rpmAt(2), drive.rpmAt(3));
+            } else if (cmd == 'P') {
+                s_pinScanActive = true;
+                s_pinScanMs = millis();
+                memset(s_pinFlip, 0, sizeof(s_pinFlip));
+                for (int i = 0; i < 8; i++) s_pinPrev[i] = digitalRead(s_encPins[i]);
+                Serial.println("[PIN] scanning 2s - drive wheels with W now");
+            } else if (cmd == 'I') {
+                // 静止电平体检：10 次采样统计每脚高电平次数
+                // INPUT_PULLUP 下：10=稳定高(正常上拉/悬空/接5V) 0=稳定低(接GND/被拉低) 1..9=抖动(接触不良/无供电)
+                uint8_t hi[8] = {};
+                for (int k = 0; k < 10; k++) {
+                    for (int i = 0; i < 8; i++) hi[i] += digitalRead(s_encPins[i]);
+                    delay(2);
+                }
+                Serial.printf("[IDLE] /10 high: M1 A%u B%u | M2 A%u B%u | M3 A%u B%u | M4 A%u B%u\n",
+                              hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7]);
+                Serial.println("[IDLE] 10=high(floating/5V) 0=low(GND/short) 1-9=noisy");
+            } else if (cmd == 'A') {
+                if (s_autoScanActive) {
+                    s_autoScanActive = false;
+                    drive.stop();
+                    Serial.println("[AUTO] cancelled");
+                } else {
+                    s_autoScanActive = true;
+                    s_autoStep = 0;
+                    s_autoScanMs = millis();
+                    for (int i = 0; i < 4; i++) s_autoCntBefore[i] = drive.rawAt(i);
+                    drive.directWheel(0, 30);
+                    Serial.println("[AUTO] start: M1..M4 each 1.5s @30%");
+                }
             } else if (cmd == 'V') {
                 Serial.printf("[BAT] %.2f V (%d%%)\n",
                               sensors.batteryV(), (int)sensors.batteryPct());
             } else if (cmd == '?' || cmd == 'H') {
-                Serial.println("[HELP] S=stop  T<thr> <st>=drive 1s  L<thr> <st>=drive 10s  E=encoder  V=battery");
+                Serial.println("[HELP] S=stop  T<thr> <st>=drive 1s  L<thr> <st>=drive 10s  W<m> <pct>=single wheel  A=auto 4-wheel  I=idle pins  P=pin scan  E=encoder  V=battery");
             } else {
                 Serial.println("[CMD] unknown, send ? for help");
             }
@@ -166,6 +230,7 @@ void setup() {
     delay(300);
     Serial.println();
     Serial.println("=== Track-B Magnetic Wall-Climbing Chassis ===");
+    Serial.println("[FW] v2026-1227-2055 | arc-narrow=OFF (linear mix) | ramp=80rpm/s | M2flip=ON");
     Serial.printf("ENC %.0f CPR/rev, wheel %.0f mm, rated %.0f rpm\n",
                   ENC_CPR_SINGLE, WHEEL_DIA_M * 1000.0f, MOTOR_RATED_RPM);
 
@@ -224,6 +289,21 @@ void setup() {
 void loop() {
     uint32_t now = millis();
     handleSerial();
+
+    // 编码器引脚翻转采样（P 命令启动，2 秒后打印结果）
+    if (s_pinScanActive) {
+        for (int i = 0; i < 8; i++) {
+            uint8_t v = digitalRead(s_encPins[i]);
+            if (v != s_pinPrev[i]) { s_pinFlip[i]++; s_pinPrev[i] = v; }
+        }
+        if (now - s_pinScanMs >= 2000) {
+            s_pinScanActive = false;
+            Serial.printf("[PIN] 2s flips: M1 A%u B%u | M2 A%u B%u | M3 A%u B%u | M4 A%u B%u\n",
+                          s_pinFlip[0], s_pinFlip[1], s_pinFlip[2], s_pinFlip[3],
+                          s_pinFlip[4], s_pinFlip[5], s_pinFlip[6], s_pinFlip[7]);
+        }
+    }
+
     sensors.update();
 
     // ---------- 100Hz 控制 ----------
@@ -275,7 +355,31 @@ void loop() {
         }
 
         // 4) 执行
-        if (fault) {
+        if (s_autoScanActive) {
+            // 四轮轮巡：每 1.5s 单独驱动一轮，打印四通道计数增量
+            if (now - s_autoScanMs >= 1500) {
+                int32_t d[4];
+                for (int i = 0; i < 4; i++) d[i] = drive.rawAt(i) - s_autoCntBefore[i];
+                Serial.printf("[AUTO] M%d @30%%: dM1=%ld dM2=%ld dM3=%ld dM4=%ld\n",
+                              s_autoStep + 1, (long)d[0], (long)d[1], (long)d[2], (long)d[3]);
+                drive.stop();
+                s_autoStep++;
+                if (s_autoStep >= 4) {
+                    s_autoScanActive = false;
+                    Serial.println("[AUTO] done");
+                } else {
+                    s_autoScanMs = millis();
+                    for (int i = 0; i < 4; i++) s_autoCntBefore[i] = drive.rawAt(i);
+                    drive.directWheel(s_autoStep, 30);
+                }
+            }
+        } else if (s_wheelTestIdx >= 0 && (now - s_wheelTestMs < 5000)) {
+            drive.directWheel(s_wheelTestIdx, s_wheelTestPct);
+        } else if (s_wheelTestIdx >= 0) {
+            s_wheelTestIdx = -1;
+            drive.stop();
+            Serial.println("[CMD] wheel test expired -> stop");
+        } else if (fault) {
             drive.stop();
             if (stall && !s_lastStall)    Serial.println("[SAFE] STALL -> stop");
             if (lowBat && !s_lastLowBat)  Serial.printf("[SAFE] LOW BATTERY %.2fV -> stop\n", vbat);
